@@ -22,6 +22,7 @@ import pandas as pd
 import pymysql
 from BollingerBand_MFI10_Data import DailyPriceSynchronizer
 from BollingerBand_MFI10_Status import STATUS_PATH, write_status
+from DB_Intraday_Peak import DatabaseMinuteSource, KST, PeakTimeError, analyze_peak_time
 from Trading_Code import creon_code, normalize_code
 from BollingerBand_MFI10_Selection import (
     TOP_STOCK_COUNT,
@@ -56,6 +57,8 @@ FILL_CHECK_ATTEMPTS = 5
 FILL_CHECK_INTERVAL = 0.5
 POSITION_PAGE_SIZE = 50
 DECISION_LOG_INTERVAL_SECONDS = 300
+PEAK_QUOTE_MAX_AGE_SECONDS = 30
+DEFAULT_PEAK_TIME = datetime_time(11, 0)
 
 
 class TraderAlreadyRunningError(RuntimeError):
@@ -150,6 +153,7 @@ class Quote:
     price: int
     ask: int
     bid: int
+    bid_available: bool = True
 
 
 @dataclass(frozen=True)
@@ -190,7 +194,7 @@ def is_monitoring_window_open(now):
     )
 
 
-def connect_database():
+def connect_database(read_timeout=None):
     return pymysql.connect(
         host=os.environ.get('STOCK_DB_HOST', 'localhost'),
         user=os.environ.get('STOCK_DB_USER', 'root'),
@@ -198,6 +202,7 @@ def connect_database():
         database=os.environ.get('STOCK_DB_NAME', 'zunDB'),
         charset='utf8',
         autocommit=False,
+        read_timeout=read_timeout,
     )
 
 
@@ -476,6 +481,7 @@ class CreonClient:
                     price=price,
                     ask=ask if ask > 0 else price,
                     bid=bid if bid > 0 else price,
+                    bid_available=bid > 0,
                 )
             return quotes
 
@@ -497,6 +503,7 @@ class CreonClient:
                 price=price,
                 ask=ask if ask > 0 else price,
                 bid=bid if bid > 0 else price,
+                bid_available=bid > 0,
             )
         return quotes
 
@@ -913,6 +920,33 @@ def daytrading_net_profit_target(now):
     return DAYTRADING_NET_PROFIT_TARGET
 
 
+def peak_time_sell_signal(
+    now, previous, quote, state, peak_time,
+    max_quote_age_seconds=PEAK_QUOTE_MAX_AGE_SECONDS,
+):
+    if (
+        peak_time is None or previous is None or state.quantity <= 0
+        or state.average_price <= 0 or quote.price <= 0 or quote.bid <= 0
+        or not quote.bid_available
+    ):
+        return False
+    previous_at, previous_price = previous
+    age = (now - previous_at).total_seconds()
+    start = datetime.combine(now.date(), peak_time)
+    end = min(start + timedelta(minutes=30), datetime.combine(
+        now.date(), datetime_time(15, 1)
+    ))
+    if peak_time == datetime_time(15, 0):
+        start -= timedelta(minutes=30)
+    return (
+        previous_at.date() == now.date()
+        and 0 < age <= max_quote_age_seconds
+        and start <= now < end
+        and quote.price < previous_price
+        and daytrading_net_profit_rate(quote.bid, state.average_price) > 0
+    )
+
+
 def is_market_open(now):
     return is_monitoring_window_open(now)
 
@@ -951,6 +985,59 @@ def wait_until_market_open():
         time.sleep(min(60, max(1, (opening - now).total_seconds())))
 
 
+def prepare_intraday_peak_times(codes, market_open):
+    """Analyze existing DB minute bars before the session, without collecting data."""
+    opening = market_open.replace(tzinfo=KST)
+    deadline = opening - timedelta(seconds=15)
+    if datetime.now(KST) >= deadline:
+        print('[분봉 분석 중단] 개장 전 준비 시간이 부족합니다. 기존 매도 규칙만 유지합니다.')
+        return {}
+    connection = None
+    results = {}
+    try:
+        connection = connect_database(read_timeout=5)
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        source = DatabaseMinuteSource(
+            connection, deadline=deadline, max_queries=max(1, 2 * len(codes))
+        )
+        for code in sorted(set(codes)):
+            try:
+                result = analyze_peak_time(
+                    code, source=source, market_open=opening, min_valid_days=1
+                )
+            except (PeakTimeError, ValueError, pymysql.MySQLError, OSError) as exc:
+                print(f'[분봉 분석 실패] {code}: {exc}; 해당 종목 새 매도 규칙 미적용')
+                if datetime.now(KST) >= deadline:
+                    break
+                continue
+            warnings = '; '.join(result.incomplete_reasons) or '없음'
+            print(
+                f'[분봉 분석] {code} 고가시간 '
+                f'{result.peak_time.strftime("%H:%M") if result.peak_time else "없음"}, '
+                f'유효 {result.valid_day_count}/20일, 저장 {result.available_day_count}일, '
+                f'마지막 유효일 {result.last_valid_date}, 마지막 자료일 {result.last_data_date} '
+                f'| 주의: {warnings}',
+                flush=True,
+            )
+            if result.peak_time is not None:
+                results[code] = result.peak_time
+            else:
+                results[code] = DEFAULT_PEAK_TIME
+                print(
+                    f'[분봉 기본시간] {code} 비교 가능한 분봉 이력 없음; '
+                    '분석 결과가 아닌 기본값 11:00 적용',
+                    flush=True,
+                )
+        return results
+    except (PeakTimeError, ValueError, pymysql.MySQLError, OSError) as exc:
+        print(f'[분봉 분석 실패] DB 조회 불가: {exc}; 기존 매도 규칙 유지', flush=True)
+        return results
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 class Trader:
     def __init__(
         self, connection, creon, candidates, live, states=None,
@@ -958,6 +1045,8 @@ class Trader:
         daytrading_monitor_only=False, exclude_daytrading_positions=False,
         daily_price_sync=None,
         status_path=None,
+        peak_times=None,
+        peak_quote_max_age_seconds=PEAK_QUOTE_MAX_AGE_SECONDS,
     ):
         self.connection = connection
         self.creon = creon
@@ -981,6 +1070,9 @@ class Trader:
         self.last_orders = {}
         self.cycle_error = ''
         self.last_errors = {}
+        self.peak_times = dict(peak_times or {})
+        self.previous_quotes = {}
+        self.peak_quote_max_age_seconds = peak_quote_max_age_seconds
 
     def _refresh_daily_data(self, now):
         if self.daily_price_sync is None:
@@ -1208,6 +1300,7 @@ class Trader:
                     )
                 except Exception as exc:
                     self.cycle_error = f'시세 조회 오류: {exc}'
+                    self.previous_quotes.pop(stock.code, None)
                     self._log_error(
                         stock,
                         f'애프터마켓 대상 확인 실패, 주문 차단: {exc}',
@@ -1253,6 +1346,7 @@ class Trader:
             quotes = self.creon.get_quotes(candidates, session=quote_session)
         except Exception as exc:
             self.cycle_error = f'시세 조회 오류: {exc}'
+            self.previous_quotes.clear()
             print(
                 f'[시세 조회 오류] {quote_session} 시세를 가져오지 못했습니다: '
                 f'{exc}; 다음 주기에 재시도합니다.',
@@ -1260,6 +1354,7 @@ class Trader:
             )
             return
         positions = self.creon.get_positions() if self.live else {}
+        quote_time = datetime.now()
         states_to_save = {}
         buy_condition_checks = 0
         buy_signal_count = 0
@@ -1267,6 +1362,7 @@ class Trader:
         for stock in candidates:
             quote = quotes.get(stock.code)
             if quote is None:
+                self.previous_quotes.pop(stock.code, None)
                 self._log_error(stock, '현재가 조회 실패')
                 self._record_decision(
                     stock, None, self.states.get(stock.code, PositionState()),
@@ -1279,6 +1375,8 @@ class Trader:
                 self.last_errors.pop(stock.code)
 
             state = self.states.setdefault(stock.code, PositionState())
+            previous_quote = self.previous_quotes.get(stock.code)
+            self.previous_quotes[stock.code] = (quote_time, quote.price)
             broker_position = positions.get(stock.code, BrokerPosition())
             if self.live and broker_position.quantity != state.quantity:
                 daytrading_quantity = self.daytrading_order_quantities.get(
@@ -1346,6 +1444,16 @@ class Trader:
                         else 'hold'
                     )
             else:
+                peak_time = self.peak_times.get(stock.code)
+                peak_signal = (
+                    session == 'REGULAR'
+                    and peak_time_sell_signal(
+                        quote_time, previous_quote, quote, state, peak_time,
+                        self.peak_quote_max_age_seconds,
+                    )
+                )
+                if state.exit_reason == 'peak_time_profit' and not peak_signal:
+                    state.exit_reason = ''
                 restrictions = []
                 if not self.allow_entries:
                     restrictions.append('감시 전용')
@@ -1370,12 +1478,33 @@ class Trader:
                     stock, quote, state, session, restrictions
                 )
                 self._record_decision(stock, quote, state, restrictions)
-                action = state.exit_reason or decide_action(
+                base_action = decide_action(
                     stock,
                     quote.price,
                     state,
                     allow_entry=entry_allowed,
                 )
+                if state.exit_reason == 'peak_time_profit':
+                    action = (
+                        base_action if base_action in ('trailing_stop', 'sell_signal')
+                        else state.exit_reason
+                    )
+                else:
+                    action = state.exit_reason or base_action
+                if (
+                    peak_signal and peak_time is not None
+                    and previous_quote is not None
+                    and action in ('hold', 'buy_signal', 'peak_time_profit')
+                ):
+                    action = 'peak_time_profit'
+                    print(
+                        f'[분봉 고가시간 매도] {stock.company} ({stock.code}) '
+                        f'기준 {peak_time:%H:%M}, 이전 {previous_quote[1]:,}원 '
+                        f'→ 현재 {quote.price:,}원, 매수호가 {quote.bid:,}원, '
+                        f'예상 순수익률 '
+                        f'{daytrading_net_profit_rate(quote.bid, state.average_price):.2%}',
+                        flush=True,
+                    )
                 if action == 'buy_signal' and buy_quantity(state, quote.ask) == 0:
                     action = 'hold'
             if state.quantity > 0 and state.peak_price <= 0:
@@ -1386,14 +1515,16 @@ class Trader:
 
             if action in (
                 'trailing_stop', 'sell_signal', 'daytrading_take_profit',
-                'daytrading_end_of_day',
+                'daytrading_end_of_day', 'peak_time_profit',
             ):
                 state.exit_reason = action
                 if action == 'trailing_stop':
                     state.stop_triggered = True
                 states_to_save[stock.code] = state
                 self._sell(stock, quote, state, action)
-                row = self._record_decision(stock, quote, state, ['매도 관리 중'])
+                row = self._record_decision(
+                    stock, quote, state, [f'매도 관리 중: {action}']
+                )
                 row['status'] = 'selling'
                 continue
 
@@ -1726,10 +1857,40 @@ def main(args=None):
     args = args or parse_args()
     connection = connect_database()
     lock_name = None
+    peak_times = {}
     try:
         candidates = load_kospi_candidates(connection)
         if not args.live:
             print_candidate_summary(candidates, args.live)
+
+        if args.live:
+            ensure_position_state_table(connection)
+        creon = CreonClient(enable_trading=args.live)
+        if args.live:
+            process_role = (
+                'daytrading' if args.daytrading_monitor_only else 'mfi'
+            )
+            lock_name = acquire_trader_lock(
+                connection, creon.account, role=process_role
+            )
+
+        start_time = datetime.now()
+        if (
+            args.live and not args.daytrading_monitor_only
+            and start_time.weekday() < 5
+            and start_time.time() < TRADING_START
+        ):
+            owned_codes = load_position_state_codes(
+                connection, creon.account, ('mfi', '')
+            )
+            codes = owned_codes.union(
+                stock.code for stock in candidates if stock.selected
+            )
+            peak_times = prepare_intraday_peak_times(
+                codes, datetime.combine(start_time.date(), TRADING_START)
+            )
+        elif not args.daytrading_monitor_only:
+            print('[분봉 분석 생략] 당일 개장 전 실행이 아니므로 새 매도 규칙 미적용')
 
         if args.live and not is_market_open(datetime.now()):
             wait_until_market_open()
@@ -1748,18 +1909,11 @@ def main(args=None):
                     ),
                 )
 
-        if args.live:
-            ensure_position_state_table(connection)
-
-        creon = CreonClient(enable_trading=args.live)
         states = {}
         daytrading_order_quantities = {}
         if args.live:
             process_role = (
                 'daytrading' if args.daytrading_monitor_only else 'mfi'
-            )
-            lock_name = acquire_trader_lock(
-                connection, creon.account, role=process_role
             )
             positions = creon.get_positions()
             daytrading_order_quantities = load_daytrading_order_codes(
@@ -1872,6 +2026,10 @@ def main(args=None):
             status_path=(
                 STATUS_PATH if args.live and not args.daytrading_monitor_only else None
             ),
+            peak_quote_max_age_seconds=max(
+                PEAK_QUOTE_MAX_AGE_SECONDS, args.interval * 2 + 10
+            ),
+            peak_times=peak_times,
         )
         if not args.live:
             print('DRY RUN: 주문을 전송하지 않습니다.')

@@ -2,3 +2,7 @@
 *.[cC][sS][vV]
 *.[lL][oO][gG]
 *.[lL][oO][gG].*
+
+# Generated images and Python bytecode.
+*.[pP][nN][gG]
+*.[pP][yY][cC]
