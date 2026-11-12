@@ -127,7 +127,7 @@ class PeakSellTests(unittest.TestCase):
             trader.run_cycle()
         sell.assert_not_called()
 
-    def test_existing_stop_precedes_new_signal(self):
+    def test_legacy_stop_does_not_override_peak_time_profit(self):
         stock = SimpleNamespace(code='005930', company='Stock', selected=True, ma20=9500, mfi10=45)
         creon = Mock()
         creon.get_quotes.return_value = {stock.code: self.quote}
@@ -144,7 +144,8 @@ class PeakSellTests(unittest.TestCase):
             clock.now.return_value = self.now
             clock.combine.side_effect = datetime.combine
             trader.run_cycle()
-        self.assertEqual(sell.call_args.args[-1], 'trailing_stop')
+        self.assertEqual(sell.call_args.args[-1], 'peak_time_profit')
+        self.assertFalse(self.state.stop_triggered)
 
     def test_unavailable_price_in_one_cycle_cannot_be_used_as_previous_sample(self):
         stock = SimpleNamespace(code='005930', company='Stock', selected=True, ma20=9500, mfi10=45)

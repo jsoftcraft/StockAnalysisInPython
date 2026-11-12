@@ -20,6 +20,7 @@ from BollingerBand_MFI10_Trader import (
     acquire_trader_lock,
     daytrading_net_profit_rate,
     daytrading_net_profit_target,
+    decide_action,
     filter_candidates_by_owner,
     load_company_names,
     load_position_state_codes,
@@ -30,6 +31,62 @@ from BollingerBand_MFI10_Trader import (
     run_trader,
     trading_session,
 )
+
+
+class SellRuleTests(unittest.TestCase):
+    def test_peak_decline_and_legacy_stop_flag_do_not_trigger_sale(self):
+        stock = SimpleNamespace(ma20=100, mfi10=50)
+        for price in (96, 95, 80):
+            for triggered in (False, True):
+                with self.subTest(price=price, triggered=triggered):
+                    state = PositionState(
+                        quantity=3, average_price=100, peak_price=100,
+                        stop_triggered=triggered,
+                    )
+                    self.assertEqual(
+                        decide_action(stock, price, state, allow_entry=False),
+                        'hold',
+                    )
+
+    def test_mfi_sell_still_requires_price_at_least_average_cost(self):
+        stock = SimpleNamespace(ma20=110, mfi10=85)
+        state = PositionState(quantity=3, average_price=100, peak_price=150)
+        self.assertEqual(decide_action(stock, 105, state), 'sell_signal')
+        self.assertEqual(
+            decide_action(stock, 95, state, allow_entry=False), 'hold'
+        )
+
+    def test_cycle_clears_legacy_pending_stop_without_selling(self):
+        for reason in ('', 'trailing_stop'):
+            with self.subTest(reason=reason):
+                stock = SimpleNamespace(
+                    code='005930', company='Samsung', selected=False,
+                    ma20=100, mfi10=50,
+                )
+                state = PositionState(
+                    quantity=3, average_price=100, peak_price=100,
+                    stop_triggered=True, exit_reason=reason,
+                )
+                creon = Mock()
+                creon.get_quotes.return_value = {stock.code: Quote(90, 91, 89)}
+                creon.get_positions.return_value = {
+                    stock.code: BrokerPosition(3, 100)
+                }
+                trader = Trader(
+                    None, creon, [stock], live=True,
+                    states={stock.code: state}, allow_entries=False,
+                )
+                with patch(
+                    'BollingerBand_MFI10_Trader.trading_session',
+                    return_value='REGULAR',
+                ), patch(
+                    'BollingerBand_MFI10_Trader.save_position_state'
+                ) as save, patch.object(trader, '_sell') as sell, redirect_stdout(StringIO()):
+                    trader.run_cycle()
+                sell.assert_not_called()
+                self.assertFalse(state.stop_triggered)
+                self.assertEqual(state.exit_reason, '')
+                save.assert_called_once_with(None, creon.account, stock.code, state)
 
 
 class CreonCodeTests(unittest.TestCase):
@@ -271,12 +328,12 @@ class DailyDataAndDecisionTests(unittest.TestCase):
         buy.assert_called_once()
         connection.commit.assert_called_once()
 
-    def test_refresh_failure_blocks_new_entries_but_preserves_trailing_sell(self):
-        held = replace(self.stock, code='000660', mfi10=45)
+    def test_refresh_failure_blocks_new_entries_but_preserves_mfi_sell(self):
+        held = replace(self.stock, code='000660', mfi10=85, ma20=110)
         stock = replace(self.stock, mfi10=45)
         self.creon.get_quotes.return_value = {
             stock.code: Quote(110, 111, 109),
-            held.code: Quote(90, 91, 89),
+            held.code: Quote(105, 106, 104),
         }
         self.creon.get_positions.return_value = {
             held.code: BrokerPosition(quantity=3, average_price=100),
@@ -305,7 +362,7 @@ class DailyDataAndDecisionTests(unittest.TestCase):
         ) as sell, redirect_stdout(StringIO()):
             trader.run_cycle()
         buy.assert_not_called()
-        sell.assert_called_once_with(held, Quote(90, 91, 89), state, 'trailing_stop')
+        sell.assert_called_once_with(held, Quote(105, 106, 104), state, 'sell_signal')
         self.assertIn('DB unavailable', trader.daily_data_error)
 
     def test_reference_error_blocks_entry_even_with_buy_eligible_indicators(self):
@@ -447,7 +504,7 @@ class AfterHoursSellTests(unittest.TestCase):
             quantity=3,
             average_price=100,
             peak_price=100,
-            exit_reason='trailing_stop',
+            exit_reason='sell_signal',
         )
         self.creon = SimpleNamespace(
             get_positions=lambda: {
@@ -467,7 +524,7 @@ class AfterHoursSellTests(unittest.TestCase):
             with patch.object(self.creon, 'send_preopen_close_order') as order:
                 order.return_value = 101
                 self.trader._sell(
-                    self.stock, self.quote, self.state, 'trailing_stop'
+                    self.stock, self.quote, self.state, 'sell_signal'
                 )
 
         order.assert_called_once_with('sell', '005930', 3)
@@ -483,7 +540,7 @@ class AfterHoursSellTests(unittest.TestCase):
             return_value=(BrokerPosition(quantity=0), 3),
         ):
             self.trader._sell(
-                self.stock, self.quote, self.state, 'trailing_stop'
+                self.stock, self.quote, self.state, 'sell_signal'
             )
 
         order.assert_called_once_with('sell', '005930', 3, 94)
@@ -616,12 +673,12 @@ class MonitorOnlyTests(unittest.TestCase):
     def test_monitor_only_still_dispatches_sell_for_held_position(self):
         stock = SimpleNamespace(
             code='005930', company='Samsung', selected=False,
-            ma20=100, mfi10=50,
+            ma20=110, mfi10=85,
         )
         creon = SimpleNamespace(
             account='account',
             get_quotes=lambda candidates, session: {
-                '005930': Quote(price=90, ask=91, bid=89)
+                '005930': Quote(price=105, ask=106, bid=104)
             },
             get_positions=lambda: {
                 '005930': BrokerPosition(quantity=3, average_price=100)
@@ -642,7 +699,7 @@ class MonitorOnlyTests(unittest.TestCase):
         ):
             trader.run_cycle()
 
-        sell.assert_called_once_with(stock, Quote(90, 91, 89), state, 'trailing_stop')
+        sell.assert_called_once_with(stock, Quote(105, 106, 104), state, 'sell_signal')
 
 
 class TraderOwnershipTests(unittest.TestCase):

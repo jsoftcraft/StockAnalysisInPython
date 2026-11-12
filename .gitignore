@@ -6,3 +6,4 @@
 # Generated images and Python bytecode.
 *.[pP][nN][gG]
 *.[pP][yY][cC]
+*.pyc

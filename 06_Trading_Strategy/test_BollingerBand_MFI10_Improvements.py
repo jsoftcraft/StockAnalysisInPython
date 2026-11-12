@@ -133,13 +133,13 @@ class BudgetAndStatusTests(unittest.TestCase):
         self.assertEqual(row['status'], 'filled')
         self.assertEqual(row['last_order']['quantity'], 1)
 
-    def test_unaffordable_buy_does_not_prevent_trailing_stop(self):
+    def test_unaffordable_buy_and_price_decline_do_not_trigger_sale(self):
         self.creon.get_quotes.return_value = {
             self.stock.code: Quote(price=34000, ask=34100, bid=33900)
         }
         with patch.object(self.trader, '_sell') as sell, redirect_stdout(StringIO()):
             self.run_cycle()
-        self.assertEqual(sell.call_args.args[-1], 'trailing_stop')
+        sell.assert_not_called()
         self.creon.get_available_cash.assert_not_called()
 
     def test_cash_empty_unfilled_and_partial_fill_are_distinct(self):

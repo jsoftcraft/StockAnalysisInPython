@@ -26,7 +26,6 @@ from DB_Intraday_Peak import DatabaseMinuteSource, KST, PeakTimeError, analyze_p
 from Trading_Code import creon_code, normalize_code
 from BollingerBand_MFI10_Selection import (
     TOP_STOCK_COUNT,
-    TRAILING_STOP_RATE,
     prepare_selection_indicators,
     rank_daily_top_stocks,
     selection_filter_conditions,
@@ -887,11 +886,6 @@ def decide_action(stock, price, state, allow_entry=True):
     if state.quantity == 0:
         return 'buy_signal' if _should_enter_position(stock, price, allow_entry) else 'hold'
 
-    peak_price = max(state.peak_price, state.average_price)
-    stop_price = peak_price * (1 - TRAILING_STOP_RATE)
-    if state.stop_triggered or price <= stop_price:
-        return 'trailing_stop'
-
     if (
         stock.mfi10 >= MFI_SELL_THRESHOLD
         and price < stock.ma20
@@ -1188,11 +1182,9 @@ class Trader:
             print(text, flush=True)
 
     def _log_signal(self, stock, quote, state, reason):
-        stop_price = state.peak_price * (1 - TRAILING_STOP_RATE)
         print(
             f'[모의 매도 신호] {stock.company} ({stock.code}) '
-            f'{reason}, 현재가 {quote.price:,}원, '
-            f'고점 기준 스탑 {stop_price:,.0f}원'
+            f'{reason}, 현재가 {quote.price:,}원'
         )
 
     def run_cycle(self):
@@ -1414,6 +1406,12 @@ class Trader:
                         f'{state.quantity}주가 다릅니다. 신규 주문을 중단합니다.'
                     )
 
+            if state.stop_triggered or state.exit_reason == 'trailing_stop':
+                state.stop_triggered = False
+                if state.exit_reason == 'trailing_stop':
+                    state.exit_reason = ''
+                states_to_save[stock.code] = state
+
             is_daytrading_position = (
                 self.daytrading_order_quantities.get(stock.code, 0) > 0
                 or state.owner == 'daytrading'
@@ -1486,7 +1484,7 @@ class Trader:
                 )
                 if state.exit_reason == 'peak_time_profit':
                     action = (
-                        base_action if base_action in ('trailing_stop', 'sell_signal')
+                        base_action if base_action == 'sell_signal'
                         else state.exit_reason
                     )
                 else:
@@ -1514,12 +1512,10 @@ class Trader:
                 continue
 
             if action in (
-                'trailing_stop', 'sell_signal', 'daytrading_take_profit',
+                'sell_signal', 'daytrading_take_profit',
                 'daytrading_end_of_day', 'peak_time_profit',
             ):
                 state.exit_reason = action
-                if action == 'trailing_stop':
-                    state.stop_triggered = True
                 states_to_save[stock.code] = state
                 self._sell(stock, quote, state, action)
                 row = self._record_decision(
@@ -1819,8 +1815,7 @@ def print_candidate_summary(
         print(
             f'매수: {buy_rule} | '
             f'매도: MFI{MFI_PERIOD}>={MFI_SELL_THRESHOLD}, '
-            f'현재가<MA{MA_PERIOD} | '
-            f'트레일링 스탑: 고점 대비 {TRAILING_STOP_RATE:.0%}'
+            f'현재가<MA{MA_PERIOD}'
         )
     print(
         f'{"선정":>4}  {"종목명":<20} {"코드":>6} '
