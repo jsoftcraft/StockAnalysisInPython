@@ -927,15 +927,11 @@ def peak_time_sell_signal(
     previous_at, previous_price = previous
     age = (now - previous_at).total_seconds()
     start = datetime.combine(now.date(), peak_time)
-    end = min(start + timedelta(minutes=30), datetime.combine(
-        now.date(), datetime_time(15, 1)
-    ))
-    if peak_time == datetime_time(15, 0):
-        start -= timedelta(minutes=30)
     return (
         previous_at.date() == now.date()
         and 0 < age <= max_quote_age_seconds
-        and start <= now < end
+        and start <= now
+        and trading_session(now) in ('REGULAR', 'AFTER_MARKET')
         and quote.price < previous_price
         and daytrading_net_profit_rate(quote.bid, state.average_price) > 0
     )
@@ -1444,7 +1440,7 @@ class Trader:
             else:
                 peak_time = self.peak_times.get(stock.code)
                 peak_signal = (
-                    session == 'REGULAR'
+                    session in ('REGULAR', 'AFTER_MARKET')
                     and peak_time_sell_signal(
                         quote_time, previous_quote, quote, state, peak_time,
                         self.peak_quote_max_age_seconds,

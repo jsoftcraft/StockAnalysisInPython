@@ -33,29 +33,36 @@ class PeakSellTests(unittest.TestCase):
             (self.now, (self.now, 10400), self.quote, self.state, time(10)),
             (self.now, (self.now - timedelta(days=1), 10400), self.quote, self.state, time(10)),
             (self.now, self.previous, self.quote, self.state, time(10, 30)),
-            (self.now, self.previous, self.quote, self.state, time(9, 30)),
         ):
             with self.subTest(now=now, previous=previous, peak=peak):
                 self.assertFalse(peak_time_sell_signal(now, previous, quote, state, peak))
 
-    def test_window_end_and_last_checkpoint_boundary(self):
+    def test_peak_time_through_after_market_boundaries(self):
         for now, peak, expected in (
+            (datetime(2026, 11, 9, 9, 59, 59), time(10), False),
+            (datetime(2026, 11, 9, 10, 0), time(10), True),
             (datetime(2026, 11, 9, 10, 29, 59), time(10), True),
-            (datetime(2026, 11, 9, 10, 30), time(10), False),
+            (datetime(2026, 11, 9, 10, 30), time(10), True),
             (datetime(2026, 11, 9, 14, 29, 59), time(15), False),
-            (datetime(2026, 11, 9, 14, 30), time(15), True),
-            (datetime(2026, 11, 9, 14, 59, 59), time(15), True),
+            (datetime(2026, 11, 9, 14, 30), time(15), False),
+            (datetime(2026, 11, 9, 14, 59, 59), time(15), False),
             (datetime(2026, 11, 9, 15, 0), time(15), True),
             (datetime(2026, 11, 9, 15, 0, 59), time(15), True),
-            (datetime(2026, 11, 9, 15, 1), time(15), False),
+            (datetime(2026, 11, 9, 15, 1), time(15), True),
             (datetime(2026, 11, 9, 14, 29, 59), time(14, 30), False),
             (datetime(2026, 11, 9, 14, 30), time(14, 30), True),
-            (datetime(2026, 11, 9, 15, 0), time(14, 30), False),
+            (datetime(2026, 11, 9, 15, 0), time(14, 30), True),
+            (datetime(2026, 11, 9, 15, 30), time(10), False),
+            (datetime(2026, 11, 9, 15, 40), time(10), False),
+            (datetime(2026, 11, 9, 16, 0), time(10), True),
+            (datetime(2026, 11, 9, 19, 59, 59), time(10), True),
+            (datetime(2026, 11, 9, 20, 0), time(10), False),
         ):
-            self.assertEqual(peak_time_sell_signal(
-                now, (now - timedelta(seconds=2), 10400),
-                self.quote, self.state, peak
-            ), expected)
+            with self.subTest(now=now, peak=peak):
+                self.assertEqual(peak_time_sell_signal(
+                    now, (now - timedelta(seconds=2), 10400),
+                    self.quote, self.state, peak
+                ), expected)
 
     def test_cycle_calls_existing_sell_and_does_not_change_daytrading(self):
         stock = SimpleNamespace(code='005930', company='Stock', selected=True, ma20=9500, mfi10=45)
@@ -74,6 +81,52 @@ class PeakSellTests(unittest.TestCase):
             clock.combine.side_effect = datetime.combine
             trader.run_cycle()
         self.assertEqual(sell.call_args.args[-1], 'peak_time_profit')
+
+    def test_after_market_profit_signal_sends_ioc_sell(self):
+        stock = SimpleNamespace(code='005930', company='Stock', selected=True, ma20=9500, mfi10=45)
+        now = datetime(2026, 11, 9, 18, 0)
+        creon = Mock()
+        creon.is_after_market_eligible.return_value = True
+        creon.get_quotes.return_value = {stock.code: self.quote}
+        creon.get_positions.return_value = {stock.code: BrokerPosition(10, 10000)}
+        trader = Trader(None, creon, [stock], live=True, states={stock.code: self.state},
+                        peak_times={stock.code: time(10)}, allow_entries=False)
+        trader.previous_quotes[stock.code] = (now - timedelta(seconds=2), 10400)
+        with patch('BollingerBand_MFI10_Trader.datetime', wraps=datetime) as clock, patch(
+            'BollingerBand_MFI10_Trader.save_position_state'
+        ), patch.object(
+            trader, '_wait_for_fill', return_value=(BrokerPosition(), 10)
+        ), redirect_stdout(StringIO()):
+            clock.now.return_value = now
+            trader.run_cycle()
+        creon.get_quotes.assert_called_once_with([stock], session='AFTER_MARKET')
+        creon.send_ioc_best_order.assert_called_once_with('sell', stock.code, 10, 10290)
+
+    def test_after_market_requires_eligible_stock_and_profitable_live_bid(self):
+        stock = SimpleNamespace(code='005930', company='Stock', selected=True, ma20=9500, mfi10=45)
+        now = datetime(2026, 11, 9, 18)
+        for eligible, quote, previous in (
+            (False, self.quote, (now - timedelta(seconds=2), 10400)),
+            (True, Quote(10300, 10310, 10000), (now - timedelta(seconds=2), 10400)),
+            (True, Quote(10300, 10310, 10290, False), (now - timedelta(seconds=2), 10400)),
+            (True, self.quote, (now - timedelta(seconds=31), 10400)),
+            (True, self.quote, (now - timedelta(seconds=2), 10300)),
+        ):
+            with self.subTest(eligible=eligible, quote=quote, previous=previous):
+                state = PositionState(quantity=10, average_price=10000, peak_price=10400)
+                creon = Mock()
+                creon.is_after_market_eligible.return_value = eligible
+                creon.get_quotes.return_value = {stock.code: quote}
+                creon.get_positions.return_value = {stock.code: BrokerPosition(10, 10000)}
+                trader = Trader(None, creon, [stock], live=True, states={stock.code: state},
+                                peak_times={stock.code: time(10)}, allow_entries=False)
+                trader.previous_quotes[stock.code] = previous
+                with patch('BollingerBand_MFI10_Trader.datetime', wraps=datetime) as clock, patch(
+                    'BollingerBand_MFI10_Trader.save_position_state'
+                ), patch.object(trader, '_sell') as sell, redirect_stdout(StringIO()):
+                    clock.now.return_value = now
+                    trader.run_cycle()
+                sell.assert_not_called()
 
     def test_pending_signal_does_not_sell_after_window_or_when_unprofitable(self):
         stock = SimpleNamespace(code='005930', company='Stock', selected=True, ma20=9500, mfi10=45)
